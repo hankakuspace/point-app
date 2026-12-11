@@ -1,3 +1,4 @@
+import { assertPointUpdatesActive, checkPointUpdatesActive } from "@/lib/pointUpdateControl";
 // src/app/api/use-point/route.ts
 import { NextResponse } from "next/server";
 import { db } from "@/lib/firebaseAdmin";
@@ -21,6 +22,8 @@ export async function POST(req: Request) {
     if (!session.ok) {
       return session.response;
     }
+
+    await checkPointUpdatesActive(db);
 
     if (!email || !usePoints || usePoints <= 0) {
       return NextResponse.json({ success: false, message: "Invalid input" });
@@ -141,19 +144,22 @@ export async function POST(req: Request) {
       });
     }
 
-    // Firestore更新
-    await customerDoc.ref.update({
-      points: customerData.points - usePoints,
-      updatedAt: new Date().toISOString(),
-    });
-
-    await db.collection("point_logs").add({
-      shop,
-      customerId: customerDoc.id,
-      type: "use",
-      points: usePoints,
-      reason: "point_use",
-      timestamp: new Date().toISOString(),
+    // External discount creation is deliberately outside the retried transaction.
+    await db.runTransaction(async (transaction) => {
+      await assertPointUpdatesActive(transaction, db);
+      const latest = await transaction.get(customerDoc.ref);
+      const data = latest.data() || {};
+      if (!latest.exists || data.shop !== session.shop ||
+          typeof data.points !== "number" || !Number.isFinite(data.points) || data.points < usePoints) {
+        throw new Error("POINT_USE_BALANCE_CONFLICT");
+      }
+      transaction.update(customerDoc.ref, {
+        points: data.points - usePoints, updatedAt: new Date().toISOString(),
+      });
+      transaction.set(db.collection("point_logs").doc(), {
+        shop: session.shop, customerId: customerDoc.id, type: "use", points: usePoints,
+        reason: "point_use", timestamp: new Date().toISOString(),
+      });
     });
 
     return NextResponse.json({
@@ -162,6 +168,9 @@ export async function POST(req: Request) {
       used: usePoints,
     });
   } catch (error) {
+    if (error instanceof Error && error.message === "POINT_UPDATES_PAUSED") {
+      return NextResponse.json({ success: false, error: "POINT_UPDATES_PAUSED" }, { status: 503 });
+    }
     console.error("use-point error:", error);
     return NextResponse.json({ success: false, error: (error as Error).message });
   }

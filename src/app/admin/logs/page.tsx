@@ -2,6 +2,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { pointLogPresentation, summarizePointLogs } from '@/lib/pointLogPresentation';
 import {
   Page,
   Layout,
@@ -24,7 +25,8 @@ interface Log {
   id: string;
   shop?: string | null;
   customerId: string;
-  type: 'add' | 'use';
+  type: 'add' | 'use' | 'pending';
+  status?: 'pending' | 'resolved';
   points: number;
   orderId?: string;
   reason?: string;
@@ -74,14 +76,7 @@ export default function LogsPage() {
     ? 0
     : Math.min((page + 1) * pageSizeNumber, logs.length);
 
-  const addLogsCount = logs.filter((log) => log.type === 'add').length;
-  const useLogsCount = logs.filter((log) => log.type === 'use').length;
-  const addPointsTotal = logs
-    .filter((log) => log.type === 'add')
-    .reduce((sum, log) => sum + Number(log.points || 0), 0);
-  const usePointsTotal = logs
-    .filter((log) => log.type === 'use')
-    .reduce((sum, log) => sum + Number(log.points || 0), 0);
+  const { addLogsCount, useLogsCount, addPointsTotal, usePointsTotal } = summarizePointLogs(logs);
 
   const fetchLogs = async () => {
     setLoading(true);
@@ -143,8 +138,8 @@ export default function LogsPage() {
   const rows = logs.map((log) => [
       log.id,
       log.customerId,
-      log.type,
-      log.points,
+      log.type === 'pending' ? pointLogPresentation(log).label : log.type,
+      pointLogPresentation(log).points,
       log.orderId || '',
       formatLogReason(log.reason),
       new Date(log.timestamp).toISOString(),
@@ -174,6 +169,8 @@ export default function LogsPage() {
 
   const formatLogReason = (reason?: string) => {
     switch (reason) {
+      case 'pending_purchase':
+        return '未処理購入';
       case 'purchase':
         return '購入付与';
       case 'point_use':
@@ -258,8 +255,8 @@ export default function LogsPage() {
     .map((log) => [
       new Date(log.timestamp).toLocaleString(),
       log.customerId,
-      log.type === 'add' ? '付与' : '利用',
-      log.points,
+      pointLogPresentation(log).label,
+      pointLogPresentation(log).points,
       log.orderId || '-',
       log.reason === 'admin_edit'
         ? '管理画面操作'
@@ -314,6 +311,7 @@ export default function LogsPage() {
                     { label: 'すべて', value: '' },
                     { label: '付与', value: 'add' },
                     { label: '利用', value: 'use' },
+                    { label: '購入保留記録', value: 'pending' },
                   ]}
                   value={type}
                   onChange={(value) => setType(value)}
@@ -326,6 +324,7 @@ export default function LogsPage() {
                   options={[
                     { label: 'すべて', value: '' },
                     { label: '購入付与', value: 'purchase' },
+                    { label: '未処理購入', value: 'pending_purchase' },
                     { label: 'ポイント利用', value: 'point_use' },
                     { label: '管理画面操作', value: 'admin_edit' },
                     { label: '一括付与', value: 'bulk_add' },
@@ -628,9 +627,7 @@ export default function LogsPage() {
                               as="span"
                               variant="bodyMd"
                             >
-                              {log.type === 'add'
-                                ? '付与'
-                                : '利用'}
+                              {pointLogPresentation(log).label}
                             </Text>
                           </div>
                         </IndexTable.Cell>
@@ -643,7 +640,7 @@ export default function LogsPage() {
                                 : 'attention'
                             }
                           >
-                            {`${log.type === 'use' ? '-' : '+'}${log.points} pt`}
+                            {pointLogPresentation(log).signedPoints}
                           </Badge>
                         </IndexTable.Cell>
 

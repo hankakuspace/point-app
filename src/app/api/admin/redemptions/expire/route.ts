@@ -1,3 +1,4 @@
+import { assertPointUpdatesActive, checkPointUpdatesActive } from "@/lib/pointUpdateControl";
 // src/app/api/admin/redemptions/expire/route.ts
 import { NextResponse } from "next/server";
 import { db } from "@/lib/firebaseAdmin";
@@ -174,6 +175,7 @@ export async function POST(req: Request) {
       });
     }
 
+    await checkPointUpdatesActive(db);
     const expiredAt = now.toISOString();
     const results: ExpireResult[] = [];
 
@@ -188,20 +190,26 @@ export async function POST(req: Request) {
           : null;
 
       try {
+        await checkPointUpdatesActive(db);
         const deactivateResult = await deactivateShopifyDiscount(
           discountCode,
           discountNodeId,
           shop
         );
 
-        await doc.ref.update({
+        await db.runTransaction(async (transaction) => {
+          await assertPointUpdatesActive(transaction, db);
+          const latest = await transaction.get(doc.ref);
+          if (!latest.updateTime?.isEqual(doc.updateTime)) throw new Error("REDEMPTION_STATE_CONFLICT");
+          transaction.update(doc.ref, {
           ...(retryFailed ? {} : { status: "expired", expiredAt }),
           updatedAt: expiredAt,
           shopifyDeactivated: deactivateResult.shopifyDeactivated,
           discountNodeId:
             (deactivateResult as any).discountNodeId || discountNodeId || null,
           expireError: deactivateResult.error || null,
-        }, { lastUpdateTime: doc.updateTime });
+        });
+        });
 
         results.push({
           id: doc.id,
@@ -209,6 +217,7 @@ export async function POST(req: Request) {
           error: deactivateResult.error,
         });
       } catch (error) {
+        if (error instanceof Error && ["POINT_UPDATES_PAUSED", "REDEMPTION_STATE_CONFLICT"].includes(error.message)) throw error;
         // A concurrent update must not be overwritten by the failure-recording path.
         // Shopify calls stay outside Firestore retries; external and local writes
         // cannot be made atomic without a separate recovery protocol.
@@ -220,12 +229,17 @@ export async function POST(req: Request) {
         }
         const errorMessage = "Failed to expire point redemption";
 
-        await doc.ref.update({
+        await db.runTransaction(async (transaction) => {
+          await assertPointUpdatesActive(transaction, db);
+          const latest = await transaction.get(doc.ref);
+          if (!latest.updateTime?.isEqual(doc.updateTime)) throw new Error("REDEMPTION_STATE_CONFLICT");
+          transaction.update(doc.ref, {
           ...(retryFailed ? {} : { status: "expired", expiredAt }),
           updatedAt: expiredAt,
           shopifyDeactivated: false,
           expireError: errorMessage,
-        }, { lastUpdateTime: doc.updateTime });
+        });
+        });
 
         results.push({
           id: doc.id,
@@ -243,7 +257,8 @@ export async function POST(req: Request) {
       expiredIds: expiredTargets.map((doc) => doc.id),
       results,
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.message === "POINT_UPDATES_PAUSED") return NextResponse.json({ success: false, error: error.message }, { status: 503 });
     console.error("Failed to expire point redemptions");
 
     return NextResponse.json(

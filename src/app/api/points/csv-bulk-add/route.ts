@@ -1,3 +1,4 @@
+import { assertPointUpdatesActive } from "@/lib/pointUpdateControl";
 // src/app/api/points/csv-bulk-add/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/firebaseAdmin";
@@ -282,6 +283,7 @@ export async function POST(req: NextRequest) {
       }
 
       await db.runTransaction(async (transaction) => {
+      await assertPointUpdatesActive(transaction, db);
         const latestCustomerSnap = await transaction.get(foundCustomer.ref);
         const latestCustomerData = latestCustomerSnap.data() || {};
 
@@ -317,6 +319,9 @@ export async function POST(req: NextRequest) {
       failedRows,
     });
   } catch (error: any) {
+    if (error instanceof Error && error.message === "POINT_UPDATES_PAUSED") {
+      return NextResponse.json({ success: false, error: "POINT_UPDATES_PAUSED" }, { status: 503 });
+    }
     console.error("Error in POST /api/points/csv-bulk-add:", error);
 
     return NextResponse.json(

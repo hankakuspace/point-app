@@ -1,3 +1,4 @@
+import { assertPointUpdatesActive, checkPointUpdatesActive } from "@/lib/pointUpdateControl";
 // src/app/api/use-point-form/route.ts
 import { NextResponse } from "next/server";
 import { db } from "@/lib/firebaseAdmin";
@@ -412,6 +413,7 @@ export async function POST(req: Request) {
       });
     }
 
+    await checkPointUpdatesActive(db);
     const nowBeforeIssue = new Date().toISOString();
 
     const issuedSnapshot = await db
@@ -421,7 +423,7 @@ export async function POST(req: Request) {
       .get();
 
     if (!issuedSnapshot.empty) {
-      const batch = db.batch();
+      const expirationUpdates: Array<{ ref: FirebaseFirestore.DocumentReference; data: FirebaseFirestore.UpdateData<FirebaseFirestore.DocumentData>; updateTime: FirebaseFirestore.Timestamp }> = [];
 
       for (const doc of issuedSnapshot.docs) {
         const redemption = doc.data();
@@ -451,17 +453,24 @@ export async function POST(req: Request) {
           expireError = (error as Error).message;
         }
 
-        batch.update(doc.ref, {
+        expirationUpdates.push({ ref: doc.ref, updateTime: doc.updateTime, data: {
           status: "expired",
           expiredAt: nowBeforeIssue,
           updatedAt: nowBeforeIssue,
           expireReason: "reissued",
           shopifyDeactivated,
           expireError,
-        });
+        } });
       }
 
-      await batch.commit();
+      await db.runTransaction(async (transaction) => {
+        await assertPointUpdatesActive(transaction, db);
+        for (const item of expirationUpdates) {
+          const current = await transaction.get(item.ref);
+          if (!current.updateTime?.isEqual(item.updateTime)) throw new Error("REDEMPTION_STATE_CONFLICT");
+        }
+        for (const item of expirationUpdates) transaction.update(item.ref, item.data);
+      });
     }
 
     const discountAmount = usePoints;
@@ -519,6 +528,7 @@ export async function POST(req: Request) {
       },
     };
 
+    await checkPointUpdatesActive(db);
     const response = await callShopifyAdminAPI(mutation, variables, shop || undefined);
     const discountResult = response?.discountCodeBasicCreate;
     const userErrors = discountResult?.userErrors || [];
@@ -543,7 +553,9 @@ export async function POST(req: Request) {
 
     const remainingPoints = currentPoints;
 
-    await db.collection("point_redemptions").doc(discountCode).set({
+    await db.runTransaction(async (transaction) => {
+    await assertPointUpdatesActive(transaction, db);
+    transaction.set(db.collection("point_redemptions").doc(discountCode), {
       customerId,
       email,
       discountCode,
@@ -555,6 +567,7 @@ export async function POST(req: Request) {
       createdAt: new Date().toISOString(),
       usedAt: null,
       orderId: null,
+    });
     });
 
     if (returnMode === "cart") {
@@ -568,6 +581,7 @@ export async function POST(req: Request) {
       remainingPoints,
     });
   } catch (error) {
+    if (error instanceof Error && error.message === "POINT_UPDATES_PAUSED") return renderHtml({ title: "ポイント利用を一時停止しています", message: "時間をおいてもう一度お試しください。" });
     console.error("use-point-form error:", error);
 
     return renderHtml({

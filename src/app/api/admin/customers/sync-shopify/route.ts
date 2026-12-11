@@ -1,8 +1,9 @@
+import { assertPointUpdatesActive, checkPointUpdatesActive } from "@/lib/pointUpdateControl";
 import { isManagedTokenShop, getManagedShopifyAccessToken } from "@/lib/shopify";
 import { assertLegacyRefreshAllowed } from "@/lib/legacyTokenWriteGuard";
 // src/app/api/admin/customers/sync-shopify/route.ts
 import { NextResponse } from "next/server";
-import { FieldValue } from "firebase-admin/firestore";
+
 import { db } from "@/lib/firebaseAdmin";
 import { requireShopifySessionToken } from "@/lib/shopifySessionToken";
 
@@ -237,37 +238,13 @@ export async function POST(req: Request) {
       }
     }
 
-    const existingCustomersSnapshot = await db
-      .collection("customers")
-      .where("shop", "==", shop)
-      .get();
-
-    const existingCustomerIds = new Set(
-      existingCustomersSnapshot.docs.map((doc) => doc.id)
-    );
-
-    let batch = db.batch();
-    let batchOperationCount = 0;
-
-    const commitBatchIfNeeded = async (force = false) => {
-      if (batchOperationCount === 0) {
-        return;
-      }
-
-      if (!force && batchOperationCount < 450) {
-        return;
-      }
-
-      await batch.commit();
-      batch = db.batch();
-      batchOperationCount = 0;
-    };
-
+    await checkPointUpdatesActive(db);
     let hasNextPage = true;
     let after: string | null = null;
     let syncedCount = 0;
     let createdCount = 0;
     let updatedCount = 0;
+    let conflictCount = 0;
 
     while (hasNextPage) {
       const query = `
@@ -338,46 +315,49 @@ export async function POST(req: Request) {
       for (const edge of customers.edges) {
         const customer = edge.node;
         const customerId = getNumericCustomerId(customer.id);
+        if (!/^gid:\/\/shopify\/Customer\/[1-9][0-9]*$/.test(customer.id) ||
+            !Number.isSafeInteger(Number(customerId))) {
+          conflictCount += 1;
+          continue;
+        }
         const customerRef = db.collection("customers").doc(customerId);
-        const isExistingCustomer = existingCustomerIds.has(customerId);
-
         const customerData = {
-          shop,
-          shopifyCustomerGid: customer.id,
-          name: buildCustomerName(customer),
-          email: customer.email || "",
-          createdAt: customer.createdAt || null,
+          shop, shopifyCustomerGid: customer.id, name: buildCustomerName(customer),
+          email: customer.email || "", createdAt: customer.createdAt || null,
           updatedAt: new Date().toISOString(),
         };
-
-        if (isExistingCustomer) {
-          batch.set(customerRef, customerData, { merge: true });
-          updatedCount += 1;
-        } else {
-          batch.set(
-            customerRef,
-            {
-              ...customerData,
-              points: FieldValue.increment(0),
-            },
-            { merge: true }
-          );
-
-          existingCustomerIds.add(customerId);
-          createdCount += 1;
+        const outcome = await db.runTransaction(async (transaction) => {
+      await assertPointUpdatesActive(transaction, db);
+          const snapshot = await transaction.get(customerRef);
+          const aliases = await transaction.get(db.collection("customers")
+            .where("customerId", "==", Number(customerId)));
+          const stringAliases = await transaction.get(db.collection("customers")
+            .where("customerId", "==", customerId));
+          if ([...aliases.docs, ...stringAliases.docs].some((doc) => doc.id !== customerId)) return "conflict";
+          if (snapshot.exists) {
+            const stored = snapshot.data() || {};
+            if (stored.shop !== shop ||
+                (stored.customerId != null && String(stored.customerId) !== customerId) ||
+                (stored.shopifyCustomerGid != null && stored.shopifyCustomerGid !== customer.id)) return "conflict";
+            transaction.set(customerRef, customerData, { merge: true });
+            return "updated";
+          }
+          transaction.set(customerRef, { ...customerData, points: 0 });
+          return "created";
+        });
+        if (outcome === "conflict") {
+          conflictCount += 1;
+          continue;
         }
-
-        batchOperationCount += 1;
+        if (outcome === "created") createdCount += 1;
+        else updatedCount += 1;
         syncedCount += 1;
-
-        await commitBatchIfNeeded();
       }
 
       hasNextPage = customers.pageInfo.hasNextPage;
       after = customers.pageInfo.endCursor;
     }
 
-    await commitBatchIfNeeded(true);
 
     return NextResponse.json({
       success: true,
@@ -385,8 +365,12 @@ export async function POST(req: Request) {
       syncedCount,
       createdCount,
       updatedCount,
+      conflictCount,
     });
   } catch (error) {
+    if (error instanceof Error && error.message === "POINT_UPDATES_PAUSED") {
+      return NextResponse.json({ success: false, error: "POINT_UPDATES_PAUSED" }, { status: 503 });
+    }
     console.error("Failed to sync Shopify customers:", error);
 
     return NextResponse.json(

@@ -1,3 +1,4 @@
+import { assertPointUpdatesActive } from "@/lib/pointUpdateControl";
 // src/app/api/points/bulk-add/route.ts
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/firebase';
@@ -25,7 +26,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'ポイント数を指定してください' }, { status: 400 });
     }
 
-    const batch = db.batch();
+    await db.runTransaction(async (transaction) => {
+    await assertPointUpdatesActive(transaction, db);
     const customersRef = db.collection('customers');
 
     if (customerId) {
@@ -33,21 +35,21 @@ export async function POST(req: NextRequest) {
       const customerDoc = customersRef.doc(customerId);
 
       const logRef = db.collection('point_logs').doc();
-      const customerSnap = await customerDoc.get();
+      const customerSnap = await transaction.get(customerDoc);
       const customerData = customerSnap.exists ? customerSnap.data() || {} : {};
 
       if (!customerSnap.exists) {
-        return NextResponse.json({ error: 'Customer not found' }, { status: 404 });
+        throw new Error('Customer not found');
       }
       const customerShop = typeof customerData.shop === 'string'
         ? customerData.shop.trim().toLowerCase() : '';
       if (customerShop !== shop) {
-        return NextResponse.json({ error: 'Customer shop mismatch' }, { status: 403 });
+        throw new Error('Customer shop mismatch');
       }
-      batch.update(customerDoc, { points: admin.firestore.FieldValue.increment(points) },
+      transaction.update(customerDoc, { points: admin.firestore.FieldValue.increment(points) },
         { lastUpdateTime: customerSnap.updateTime! });
 
-      batch.set(logRef, {
+      transaction.set(logRef, {
         customerId,
         shop,
         type: 'add',
@@ -58,15 +60,15 @@ export async function POST(req: NextRequest) {
       });
     } else {
       // 全顧客に付与
-      const snapshot = await customersRef.where('shop', '==', shop).get();
+      const snapshot = await transaction.get(customersRef.where('shop', '==', shop));
       snapshot.forEach((doc) => {
         const customerRef = customersRef.doc(doc.id);
-        batch.update(customerRef, { points: admin.firestore.FieldValue.increment(points) },
+        transaction.update(customerRef, { points: admin.firestore.FieldValue.increment(points) },
           { lastUpdateTime: doc.updateTime });
 
         const logRef = db.collection('point_logs').doc();
 
-        batch.set(logRef, {
+        transaction.set(logRef, {
           customerId: doc.id,
           shop,
           type: 'add',
@@ -78,10 +80,13 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    await batch.commit();
+    });
 
     return NextResponse.json({ success: true });
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.message === 'POINT_UPDATES_PAUSED') return NextResponse.json({ error: error.message }, { status: 503 });
+    if (error instanceof Error && error.message === 'Customer not found') return NextResponse.json({ error: error.message }, { status: 404 });
+    if (error instanceof Error && error.message === 'Customer shop mismatch') return NextResponse.json({ error: error.message }, { status: 403 });
     console.error('Error in POST /api/points/bulk-add');
     return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
   }

@@ -1,3 +1,4 @@
+import { assertPointUpdatesActive } from "./pointUpdateControl";
 // src/lib/point-settings.ts
 export interface PointSettings {
   pointRate: number;
@@ -76,7 +77,10 @@ export async function savePointSettings(
   const docId = getPointSettingsDocId(shop);
   const settings = normalizePointSettings(data);
 
-  await db.collection("settings").doc(docId).set(settings, { merge: true });
+  await db.runTransaction(async (transaction: FirebaseFirestore.Transaction) => {
+    await assertPointUpdatesActive(transaction, db);
+    transaction.set(db.collection("settings").doc(docId), settings, { merge: true });
+  });
 
   return settings;
 }

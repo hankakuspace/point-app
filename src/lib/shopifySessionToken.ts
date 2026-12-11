@@ -23,7 +23,10 @@ function getShopFromPayload(payload: SessionTokenPayload) {
     const dest = new URL(payload.dest || "");
     const issuer = new URL(payload.iss || "");
     const shop = validateShopDomain(dest.hostname);
-    if (!shop || dest.protocol !== "https:" || issuer.protocol !== "https:" ||
+    // Compare raw claims: URL parsing normalizes ports, casing and dot segments.
+    if (!shop || payload.dest !== `https://${shop}` ||
+        payload.iss !== `https://${shop}/admin` ||
+        dest.protocol !== "https:" || issuer.protocol !== "https:" ||
         dest.port || issuer.port || dest.username || dest.password ||
         issuer.username || issuer.password || dest.search || dest.hash ||
         issuer.search || issuer.hash || dest.pathname !== "/" ||

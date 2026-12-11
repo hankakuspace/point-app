@@ -1,3 +1,4 @@
+import { assertPointUpdatesActive } from "@/lib/pointUpdateControl";
 // src/app/api/admin/customers/update-points/route.ts
 
 import { NextResponse } from "next/server";
@@ -39,6 +40,7 @@ export async function POST(req: Request) {
     const customerRef = db.collection("customers").doc(customerId);
 
     const result = await db.runTransaction(async (transaction) => {
+      await assertPointUpdatesActive(transaction, db);
       const snapshot = await transaction.get(customerRef);
       if (!snapshot.exists) {
         return { error: "Customer not found", status: 404 };
@@ -73,7 +75,10 @@ export async function POST(req: Request) {
       success: true,
       points: result.points,
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.message === "POINT_UPDATES_PAUSED") {
+      return NextResponse.json({ success: false, error: "POINT_UPDATES_PAUSED" }, { status: 503 });
+    }
     console.error("Customer points update failed");
 
     return NextResponse.json(

@@ -1,3 +1,4 @@
+import { assertPointUpdatesActive } from "@/lib/pointUpdateControl";
 // src/app/api/webhooks/orders/paid/route.ts
 import crypto from "crypto";
 import { NextResponse } from "next/server";
@@ -122,6 +123,7 @@ async function fetchProductTagsByIds(productIds: string[], shop?: string | null)
 
 
 export async function POST(req: Request) {
+  let pendingContext: { shop: string; orderId: string; customerId: string; payload: ShopifyOrderPaidPayload; calculationContext?: { originalCalculationBase: number; pointRate: number } } | null = null;
   try {
     const rawBody = await req.text();
     const hmacHeader = req.headers.get("x-shopify-hmac-sha256");
@@ -150,6 +152,12 @@ export async function POST(req: Request) {
     const shopDomain = String(req.headers.get("x-shopify-shop-domain") ?? "")
       .trim()
       .toLowerCase();
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/.test(shopDomain)) {
+      return NextResponse.json({ success: false, message: "Invalid webhook shop" }, { status: 400 });
+    }
+    if (customerId && (!/^[1-9][0-9]*$/.test(customerId) || !Number.isSafeInteger(Number(customerId)))) {
+      return NextResponse.json({ success: false, message: "Invalid customer id" }, { status: 400 });
+    }
     const lineItems = Array.isArray(payload.line_items) ? payload.line_items : [];
 
     const discountCodes = Array.isArray(payload.discount_codes)
@@ -204,76 +212,15 @@ export async function POST(req: Request) {
       );
     }
 
-    let customerDoc:
-      | FirebaseFirestore.QueryDocumentSnapshot<FirebaseFirestore.DocumentData>
-      | FirebaseFirestore.DocumentSnapshot<FirebaseFirestore.DocumentData>
-      | null = null;
-
-    if (customerId) {
-      const directDoc = await db.collection("customers").doc(customerId).get();
-      if (directDoc.exists) {
-        customerDoc = directDoc;
-      } else {
-        const byCustomerIdSnapshot = await db
-          .collection("customers")
-          .where("customerId", "==", Number(customerId))
-          .limit(1)
-          .get();
-
-        if (!byCustomerIdSnapshot.empty) {
-          customerDoc = byCustomerIdSnapshot.docs[0];
-        }
-      }
-    }
-
-    if (!customerDoc && email) {
-      const byEmailSnapshot = await db
-        .collection("customers")
-        .where("email", "==", email)
-        .limit(1)
-        .get();
-
-      if (!byEmailSnapshot.empty) {
-        customerDoc = byEmailSnapshot.docs[0];
-      }
-    }
-
-    if (!customerDoc || !customerDoc.exists) {
-      if (!customerId) {
-        console.warn("No matching customer found:", { orderId, customerId, email });
-        return NextResponse.json(
-          { success: false, message: "Customer not found" },
-          { status: 404 }
-        );
-      }
-
-      const newCustomerRef = db.collection("customers").doc(customerId);
-
-      await newCustomerRef.set(
-        {
-          id: customerId,
-          customerId: Number(customerId),
-          shopifyCustomerGid: `gid://shopify/Customer/${customerId}`,
-          email,
-          name: "",
-          points: 0,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
-        { merge: true }
-      );
-
-      customerDoc = await newCustomerRef.get();
-
-      console.log("✅ Created customer from webhook", {
-        orderId,
-        customerId,
-        email,
-      });
-    }
-
-    const customerData = customerDoc.data() || {};
-
+    // Retain only the calculation inputs, never signatures, credentials or arbitrary payload fields.
+    pendingContext = { shop: shopDomain, orderId, customerId, payload: {
+      id: orderId, email, customer: customerId ? { id: customerId } : null,
+      total_price: String(payload.total_price ?? "0"), subtotal_price: String(payload.subtotal_price ?? "0"),
+      financial_status: financialStatus,
+      discount_codes: (payload.discount_codes || []).map(d => ({ code: d.code || "", amount: d.amount || "", type: d.type || "" })),
+      line_items: lineItems.map(l => ({ product_id: l.product_id ?? null, price: l.price || "0",
+        quantity: l.quantity ?? 1, total_discount: l.total_discount || "0", pre_tax_price: l.pre_tax_price || "0" })),
+    } };
     const settings = await getPointSettings(db, shopDomain);
     const pointRate =
       typeof settings?.pointRate === "number" && Number.isFinite(settings.pointRate)
@@ -337,173 +284,172 @@ export async function POST(req: Request) {
     }
 
     const originalCalculationBase = calculationBase;
-
-    let redemptionRef:
-      | FirebaseFirestore.DocumentReference<FirebaseFirestore.DocumentData>
-      | null = null;
-    let redemptionSnap:
-      | FirebaseFirestore.DocumentSnapshot<FirebaseFirestore.DocumentData>
-      | null = null;
-    let redemptionPoints = 0;
-
-    if (pointDiscountCode) {
-      redemptionRef = db.collection("point_redemptions").doc(pointDiscountCode);
-      redemptionSnap = await redemptionRef.get();
-
-      if (redemptionSnap.exists) {
-        const redemption = redemptionSnap.data() || {};
-
-        if (
-          redemption.status === "issued" &&
-          String(redemption.customerId) === String(customerDoc.id) &&
-          typeof redemption.points === "number" &&
-          Number.isFinite(redemption.points) &&
-          redemption.points > 0
-        ) {
-          redemptionPoints = redemption.points;
-        }
-      }
-    }
-
-    const pointDiscountDeduction =
-      pointDiscountAmount > 0 ? pointDiscountAmount : redemptionPoints;
-    calculationBase = Math.max(calculationBase - pointDiscountDeduction, 0);
-
-    const addPoints = Math.floor(calculationBase * pointRate);
-
-    if (addPoints <= 0 && redemptionPoints <= 0) {
-      console.log("Webhook skipped: calculated points are zero", {
-        orderId,
-        totalPrice,
-        subtotalPrice,
-        calculationBase,
-        originalCalculationBase,
-        pointDiscountAmount,
-        pointDiscountDeduction,
-        includeShipping,
-        pointRate,
-        excludedTags,
-        excludedLineItemsSubtotal,
-        eligibleLineItemsSubtotal,
-        excludedProductIds,
-      });
-      return NextResponse.json({
-        success: true,
-        skipped: true,
-        reason: "calculated_points_zero",
-      });
-    }
-
-    const pointLogRef = db.collection("point_logs").doc(`purchase_${orderId}`);
-
-    await db.runTransaction(async (transaction) => {
-      if (addPoints > 0) {
-        const pointLogSnap = await transaction.get(pointLogRef);
-
-        if (pointLogSnap.exists) {
-          throw new Error("POINT_ALREADY_GRANTED");
-        }
-      }
-
-      let latestRedemptionSnap:
-        | FirebaseFirestore.DocumentSnapshot<FirebaseFirestore.DocumentData>
-        | null = null;
-      let latestRedemption: FirebaseFirestore.DocumentData = {};
-
-      if (redemptionRef && redemptionSnap?.exists && redemptionPoints > 0) {
-        latestRedemptionSnap = await transaction.get(redemptionRef);
-        latestRedemption = latestRedemptionSnap.data() || {};
-      }
-
-      const currentPoints =
-        typeof customerData.points === "number" && Number.isFinite(customerData.points)
-          ? customerData.points
-          : 0;
-
-      const now = new Date().toISOString();
-      const nextPoints = currentPoints + addPoints - redemptionPoints;
-
-      transaction.update(customerDoc!.ref, {
-        points: nextPoints,
-        updatedAt: now,
-      });
-
-      if (addPoints > 0) {
-        transaction.set(pointLogRef, {
-          customerDocId: customerDoc!.id,
-          customerId: customerId || null,
-          shop: shopDomain,
-          type: "add",
-          points: addPoints,
-          orderId,
-          reason: "purchase",
-          email,
-          totalPrice,
-          subtotalPrice,
-          calculationBase,
-          originalCalculationBase,
-          pointDiscountAmount,
-          pointDiscountDeduction,
-          includeShipping,
-          pointRate,
-          excludedTags,
-          excludedLineItemsSubtotal,
-          eligibleLineItemsSubtotal,
-          excludedProductIds,
-          timestamp: now,
+    pendingContext.calculationContext = { originalCalculationBase, pointRate };
+    const result = await db.runTransaction(async (transaction) => {
+      await assertPointUpdatesActive(transaction, db);
+      const pendingRef = db.collection("point_logs").doc(`pending_purchase_${shopDomain}_${orderId}`);
+      const pendingSnap = await transaction.get(pendingRef);
+      if (pendingSnap.data()?.redactedAt) throw new Error("PENDING_REDACTED");
+      const resolvePending = () => {
+        if (pendingSnap.exists) transaction.update(pendingRef, {
+          status: "resolved", resolvedAt: new Date().toISOString(),
         });
+      };
+      const customers = db.collection("customers");
+      let customerRef = customerId ? customers.doc(customerId) : null;
+      let customerSnap = customerRef ? await transaction.get(customerRef) : null;
+
+      // Preserve legacy document IDs only when the authenticated shop and numeric ID agree.
+      // Never fall back to email for an order with a Shopify customer ID.
+      if (!customerSnap?.exists) {
+        const query = customerId
+          ? customers.where("customerId", "==", Number(customerId))
+          : customers.where("email", "==", email);
+        const matches = await transaction.get(query);
+        const stringMatches = customerId
+          ? await transaction.get(customers.where("customerId", "==", customerId)) : null;
+        const allMatches = [...matches.docs, ...(stringMatches?.docs || [])];
+        const owned = allMatches.filter((doc) => doc.data().shop === shopDomain);
+        if (owned.length > 1 || (customerId && allMatches.some((doc) => doc.data().shop !== shopDomain))) {
+          throw new Error("CUSTOMER_OWNERSHIP_CONFLICT");
+        }
+        if (owned.length === 1) {
+          customerSnap = owned[0];
+          customerRef = owned[0].ref;
+        }
       }
-
-      if (redemptionRef && latestRedemptionSnap?.exists && redemptionPoints > 0) {
-        if (latestRedemption.status === "issued") {
-          transaction.set(
-            db.collection("point_logs").doc(`point_use_${orderId}_${pointDiscountCode}`),
-            {
-              customerDocId: customerDoc!.id,
-              customerId: customerDoc!.id,
-              shop: shopDomain,
-              type: "use",
-              points: redemptionPoints,
-              orderId,
-              reason: "point_use",
-              discountCode: pointDiscountCode,
-              timestamp: now,
-            }
-          );
-
-          transaction.update(redemptionRef, {
-            status: "used",
-            usedAt: now,
-            orderId,
+      if (!customerRef) throw new Error("CUSTOMER_NOT_FOUND");
+      const customerData = customerSnap?.exists ? customerSnap.data() || {} : {};
+      if (customerSnap?.exists && customerData.shop !== shopDomain) {
+        throw new Error("CUSTOMER_OWNERSHIP_CONFLICT");
+      }
+      if (customerId && customerSnap?.exists &&
+          ((customerData.customerId != null && String(customerData.customerId) !== customerId) ||
+           (customerData.shopifyCustomerGid != null && customerData.shopifyCustomerGid !== `gid://shopify/Customer/${customerId}`))) {
+        throw new Error("CUSTOMER_IDENTITY_CONFLICT");
+      }
+      const pointLogRef = db.collection("point_logs").doc(`purchase_${orderId}`);
+      const pointLogSnap = await transaction.get(pointLogRef);
+      if (pointLogSnap.exists) {
+        const log = pointLogSnap.data() || {};
+        if (log.shop !== shopDomain || String(log.customerDocId || log.customerId) !== customerRef.id) {
+          throw new Error("ORDER_OWNERSHIP_CONFLICT");
+        }
+        resolvePending();
+        return { success: true, skipped: true, reason: "already_granted" };
+      }
+      const redemptionRef = pointDiscountCode
+        ? db.collection("point_redemptions").doc(pointDiscountCode) : null;
+      const redemptionSnap = redemptionRef ? await transaction.get(redemptionRef) : null;
+      const redemption = redemptionSnap?.data() || {};
+      const pointUseRef = pointDiscountCode
+        ? db.collection("point_logs").doc(`point_use_${orderId}_${pointDiscountCode}`) : null;
+      const pointUseSnap = pointUseRef ? await transaction.get(pointUseRef) : null;
+      let redemptionPoints = 0;
+      if (redemptionSnap?.exists) {
+        if (redemption.shop !== shopDomain || String(redemption.customerId) !== customerRef.id) {
+          throw new Error("REDEMPTION_OWNERSHIP_CONFLICT");
+        }
+        if (redemption.status === "used" && String(redemption.orderId) === orderId && pointUseSnap?.exists) {
+          resolvePending();
+        return { success: true, skipped: true, reason: "already_granted" };
+        }
+        if (redemption.status !== "issued" || pointUseSnap?.exists ||
+            !Number.isFinite(redemption.points) || redemption.points <= 0) {
+          throw new Error("REDEMPTION_STATE_CONFLICT");
+        }
+        redemptionPoints = redemption.points;
+      } else if (pointUseSnap?.exists) {
+        throw new Error("REDEMPTION_STATE_CONFLICT");
+      }
+      const pointDiscountDeduction = pointDiscountAmount > 0 ? pointDiscountAmount : redemptionPoints;
+      const savedCalculation = pendingSnap.data()?.calculationContext;
+      if (pendingSnap.exists && (!Number.isFinite(savedCalculation?.pointRate) ||
+          !Number.isFinite(savedCalculation?.originalCalculationBase))) {
+        throw new Error("PENDING_CALCULATION_REVIEW_REQUIRED");
+      }
+      const grantBase = savedCalculation && Number.isFinite(savedCalculation.originalCalculationBase)
+        ? savedCalculation.originalCalculationBase : originalCalculationBase;
+      const grantRate = savedCalculation && Number.isFinite(savedCalculation.pointRate)
+        ? savedCalculation.pointRate : pointRate;
+      const effectiveCalculationBase = Math.max(grantBase - pointDiscountDeduction, 0);
+      const addPoints = Math.floor(effectiveCalculationBase * grantRate);
+      if (addPoints <= 0 && redemptionPoints <= 0) {
+        if (!customerSnap?.exists) {
+          const now = new Date().toISOString();
+          transaction.set(customerRef, {
+            id: customerId, customerId: Number(customerId),
+            shopifyCustomerGid: `gid://shopify/Customer/${customerId}`,
+            shop: shopDomain, email, name: "", points: 0, createdAt: now, updatedAt: now,
           });
         }
+        resolvePending();
+        return { success: true, skipped: true, reason: "calculated_points_zero" };
       }
+      const currentPoints = customerSnap?.exists ? customerData.points : 0;
+      if (typeof currentPoints !== "number" || !Number.isFinite(currentPoints)) {
+        throw new Error("CUSTOMER_BALANCE_INVALID");
+      }
+      const now = new Date().toISOString();
+      const nextPoints = currentPoints + addPoints - redemptionPoints;
+      if (customerSnap?.exists) {
+        transaction.update(customerRef, { points: nextPoints, updatedAt: now });
+      } else {
+        transaction.set(customerRef, {
+          id: customerId, customerId: Number(customerId),
+          shopifyCustomerGid: `gid://shopify/Customer/${customerId}`,
+          shop: shopDomain, email, name: "", points: nextPoints, createdAt: now, updatedAt: now,
+        });
+      }
+      if (addPoints > 0) {
+        transaction.set(pointLogRef, {
+          customerDocId: customerRef.id, customerId: customerId || null,
+          shop: shopDomain, type: "add", points: addPoints, orderId, reason: "purchase", email,
+          totalPrice, subtotalPrice, calculationBase: effectiveCalculationBase, originalCalculationBase: grantBase,
+          pointDiscountAmount, pointDiscountDeduction, includeShipping, pointRate: grantRate, excludedTags,
+          excludedLineItemsSubtotal, eligibleLineItemsSubtotal, excludedProductIds, timestamp: now,
+        });
+      }
+      if (redemptionRef && redemptionPoints > 0 && pointUseRef) {
+        transaction.set(pointUseRef, {
+          customerDocId: customerRef.id, customerId: customerRef.id, shop: shopDomain,
+          type: "use", points: redemptionPoints, orderId, reason: "point_use",
+          discountCode: pointDiscountCode, timestamp: now,
+        });
+        transaction.update(redemptionRef, { status: "used", usedAt: now, orderId });
+      }
+      resolvePending();
+      return { success: true, added: addPoints, orderId, customerDocId: customerRef.id, customerId };
     });
-
-    console.log("✅ Added purchase points", {
-      orderId,
-      customerDocId: customerDoc.id,
-      customerId,
-      email,
-      addPoints,
-      calculationBase,
-      originalCalculationBase,
-      pointDiscountAmount,
-      pointDiscountDeduction,
-      excludedTags,
-      excludedLineItemsSubtotal,
-      eligibleLineItemsSubtotal,
-      excludedProductIds,
-    });
-
-    return NextResponse.json({
-      success: true,
-      added: addPoints,
-      orderId,
-      customerDocId: customerDoc.id,
-      customerId,
-    });
+    return NextResponse.json(result);
   } catch (error) {
+    const code = error instanceof Error ? error.message : "WEBHOOK_FAILED";
+    if (pendingContext) {
+      const safeCode = ["CUSTOMER_OWNERSHIP_CONFLICT", "CUSTOMER_IDENTITY_CONFLICT", "CUSTOMER_NOT_FOUND",
+        "ORDER_OWNERSHIP_CONFLICT", "REDEMPTION_OWNERSHIP_CONFLICT", "REDEMPTION_STATE_CONFLICT",
+        "CUSTOMER_BALANCE_INVALID", "PENDING_REDACTED", "POINT_UPDATES_PAUSED", "PENDING_CALCULATION_REVIEW_REQUIRED"].includes(code) ? code : "PURCHASE_PROCESSING_FAILED";
+      const context = pendingContext;
+      const replayPayload = { ...context.payload };
+      delete replayPayload.email;
+      try {
+        const ref = db.collection("point_logs").doc(`pending_purchase_${context.shop}_${context.orderId}`);
+        await db.runTransaction(async transaction => {
+          const snap = await transaction.get(ref);
+          if (!snap.exists) transaction.set(ref, {
+            shop: context.shop, customerId: context.customerId || null, orderId: context.orderId,
+            type: "pending", points: 0, reason: "pending_purchase", status: "pending",
+            errorCode: safeCode, email: context.payload.email || null, replayPayload,
+            ...(context.calculationContext ? { calculationContext: context.calculationContext } : {}), timestamp: new Date().toISOString(),
+          });
+        });
+        console.warn("Purchase pending", { shop: context.shop, orderId: context.orderId, code: safeCode });
+        if (safeCode === "POINT_UPDATES_PAUSED") {
+          return NextResponse.json({ success: true, pending: true, reason: safeCode });
+        }
+      } catch {
+        console.error("Pending purchase persistence failed", { shop: context.shop, orderId: context.orderId });
+      }
+    }
     if ((error as Error).message === "POINT_ALREADY_GRANTED") {
       console.log("Webhook skipped: points already granted");
       return NextResponse.json({
@@ -513,7 +459,7 @@ export async function POST(req: Request) {
       });
     }
 
-    console.error("Webhook error:", error);
+    console.error("Webhook processing failed");
     return NextResponse.json(
       { success: false, error: (error as Error).message },
       { status: 500 }
