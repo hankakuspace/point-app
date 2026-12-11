@@ -3,6 +3,7 @@
 
 import { useEffect, useState } from 'react';
 import { pointLogPresentation, summarizePointLogs } from '@/lib/pointLogPresentation';
+import { createPointLogCsv } from '@/lib/pointLogCsv';
 import {
   Page,
   Layout,
@@ -30,6 +31,7 @@ interface Log {
   points: number;
   orderId?: string;
   reason?: string;
+  reasonCode?: string;
   timestamp: string;
 }
 
@@ -141,10 +143,10 @@ export default function LogsPage() {
       log.type === 'pending' ? pointLogPresentation(log).label : log.type,
       pointLogPresentation(log).points,
       log.orderId || '',
-      formatLogReason(log.reason),
+      formatLogReason(log.reason, log.reasonCode),
       new Date(log.timestamp).toISOString(),
     ]);
-    const csvContent = '\uFEFF' + [header, ...rows].map((r) => r.join(',')).join('\n');
+    const csvContent = createPointLogCsv([header, ...rows]);
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -167,7 +169,8 @@ export default function LogsPage() {
     URL.revokeObjectURL(url);
   };
 
-  const formatLogReason = (reason?: string) => {
+  const formatLogReason = (reason?: string, reasonCode?: string) => {
+    if (reasonCode === 'admin_edit' && reason && reason !== 'admin_edit') return reason;
     switch (reason) {
       case 'pending_purchase':
         return '未処理購入';
@@ -258,9 +261,8 @@ export default function LogsPage() {
       pointLogPresentation(log).label,
       pointLogPresentation(log).points,
       log.orderId || '-',
-      log.reason === 'admin_edit'
-        ? '管理画面操作'
-        : log.reason || '-',
+      log.reasonCode === 'admin_edit' ? formatLogReason(log.reason, log.reasonCode)
+        : log.reason === 'admin_edit' ? '管理画面操作' : log.reason || '-',
     ]);
 
   return (
@@ -672,7 +674,7 @@ export default function LogsPage() {
                         <IndexTable.Cell>
                           {log.reason ? (
                             <Badge>
-                              {formatLogReason(log.reason)}
+                              {formatLogReason(log.reason, log.reasonCode)}
                             </Badge>
                           ) : (
                             '-'

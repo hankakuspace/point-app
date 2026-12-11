@@ -1,7 +1,8 @@
 // src/app/admin/customers/page.tsx
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { prepareAdjustmentAttempt, completeAdjustmentAttempt } from "@/lib/adminAdjustmentAttempt";
 import {
   Page,
   Layout,
@@ -26,6 +27,7 @@ interface PointLog {
   type: "add" | "use";
   points: number;
   reason?: string;
+  reasonCode?: string;
   orderId?: string;
   timestamp?: any;
 }
@@ -170,6 +172,7 @@ export default function CustomersPage() {
   const [bulkPoints, setBulkPoints] = useState<string>("100");
   const [bulkReason, setBulkReason] = useState("");
   const [bulkLoading, setBulkLoading] = useState(false);
+  const bulkInFlight = useRef(false);
 
   const [shopDomain, setShopDomain] = useState("");
   const pageSize = 100;
@@ -357,6 +360,7 @@ export default function CustomersPage() {
 
 
   const handleBulkPointUpdate = async () => {
+    if (bulkInFlight.current) return;
     const pointValue = Number(bulkPoints);
 
     if (selectedResources.length === 0) {
@@ -364,7 +368,7 @@ export default function CustomersPage() {
       return;
     }
 
-    if (!bulkPoints || Number.isNaN(pointValue) || pointValue <= 0) {
+    if (!bulkPoints || !Number.isFinite(pointValue) || pointValue <= 0) {
       alert("ポイント数を入力してください");
       return;
     }
@@ -372,15 +376,23 @@ export default function CustomersPage() {
     const amount =
       bulkOperation === "add" ? pointValue : -pointValue;
 
+    const shop = shopDomain || sessionStorage.getItem("pointman-shop") || "";
+    const payloadSignature = JSON.stringify([shop, [...selectedResources].sort(), amount, bulkReason.replace(/\r\n?/g, "\n").trim() || "admin_edit"]);
+    const storageKey = `pointman-admin-adjustment:${shop}`;
+    bulkInFlight.current = true;
     setBulkLoading(true);
 
     try {
+      const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(payloadSignature));
+      const signature = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, "0")).join("");
+      const attempt = prepareAdjustmentAttempt(sessionStorage, storageKey, signature, selectedResources, () => crypto.randomUUID());
       const results = await Promise.all(
         selectedResources.map(async (customerId) => {
           const res = await fetch(
             "/api/admin/customers/update-points",
             {
               method: "POST",
+              signal: AbortSignal.timeout(30000),
               headers: await getShopifySessionHeaders({
                 "Content-Type": "application/json",
               }),
@@ -388,7 +400,8 @@ export default function CustomersPage() {
                 customerId,
                 amount,
                 reason: bulkReason,
-                shop: shopDomain || sessionStorage.getItem("pointman-shop") || "",
+                operationId: attempt.operations[customerId],
+                shop,
               }),
             }
           );
@@ -415,6 +428,7 @@ export default function CustomersPage() {
             : `${selectedResources.length}名から ${pointValue} pt 減算しました`
         );
         setToastActive(true);
+        completeAdjustmentAttempt(sessionStorage, storageKey, signature);
         setBulkModalOpen(false);
         setBulkPoints("100");
         setBulkReason("");
@@ -425,6 +439,7 @@ export default function CustomersPage() {
       console.error(error);
       alert("一括ポイント更新エラー");
     } finally {
+      bulkInFlight.current = false;
       setBulkLoading(false);
     }
   };
@@ -460,7 +475,8 @@ export default function CustomersPage() {
     }
   };
 
-  const formatPointLogReason = (reason?: string) => {
+  const formatPointLogReason = (reason?: string, reasonCode?: string) => {
+    if (reasonCode === "admin_edit" && reason && reason !== "admin_edit") return reason;
     if (reason === "purchase") return "購入付与";
     if (reason === "admin_edit") return "管理調整";
     if (reason === "campaign") return "キャンペーン";
@@ -774,14 +790,14 @@ export default function CustomersPage() {
                         height: "8px",
                         borderRadius: "999px",
                         background: getLatestLogMeta(
-                          customer.latestPointLog.reason
+                          (customer.latestPointLog.reasonCode || customer.latestPointLog.reason)
                         ).dotColor,
                         flexShrink: 0,
                       }}
                     />
 
                     <Text as="span" variant="bodySm">
-                      {formatPointLogReason(customer.latestPointLog.reason)}
+                      {formatPointLogReason(customer.latestPointLog.reason, customer.latestPointLog.reasonCode)}
                     </Text>
                   </span>
                 ) : (

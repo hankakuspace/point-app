@@ -166,21 +166,17 @@ async function findCustomer(row: CsvRow, shop: string) {
   };
 }
 
-async function hasDuplicatePointLog(params: {
+function duplicatePointLogQuery(params: {
   shop: string;
   customerId: string;
   reason: string;
 }) {
-  const duplicateSnap = await db
+  return db
     .collection("point_logs")
     .where("shop", "==", params.shop)
     .where("customerId", "==", params.customerId)
     .where("type", "==", "add")
-    .where("reason", "==", params.reason)
-    .limit(1)
-    .get();
-
-  return !duplicateSnap.empty;
+    .where("reason", "==", params.reason);
 }
 
 export async function POST(req: NextRequest) {
@@ -266,26 +262,26 @@ export async function POST(req: NextRequest) {
 
       const reason = row.reason || defaultReason || "csv_import";
 
-      const duplicateExists = await hasDuplicatePointLog({
-        shop,
-        customerId: foundCustomer.id,
-        reason,
-      });
-
-      if (duplicateExists) {
-        failedRows.push({
-          lineNumber: row.lineNumber,
-          customerId: row.customerId || foundCustomer.id,
-          email: row.email,
-          reason: "重複付与防止: 同じ付与理由の履歴がすでに存在します。",
-        });
-        continue;
-      }
-
-      await db.runTransaction(async (transaction) => {
-      await assertPointUpdatesActive(transaction, db);
+      const outcome = await db.runTransaction(async (transaction) => {
         const latestCustomerSnap = await transaction.get(foundCustomer.ref);
         const latestCustomerData = latestCustomerSnap.data() || {};
+        const latestShop = typeof latestCustomerData.shop === "string"
+          ? latestCustomerData.shop.trim().toLowerCase()
+          : "";
+        if (!latestCustomerSnap.exists || latestShop !== shop) {
+          return "ownership" as const;
+        }
+
+        const duplicateSnap = await transaction.get(duplicatePointLogQuery({
+          shop,
+          customerId: foundCustomer.id,
+          reason,
+        }));
+        // Free-text administrative receipts are not CSV markers; legacy behavior is retained.
+        if (duplicateSnap.docs.some((doc) => doc.data().reasonCode !== "admin_edit")) {
+          return "duplicate" as const;
+        }
+        await assertPointUpdatesActive(transaction, db);
 
         const currentPoints =
           typeof latestCustomerData.points === "number" &&
@@ -306,8 +302,21 @@ export async function POST(req: NextRequest) {
           reason,
           timestamp: new Date().toISOString(),
         });
+        return "applied" as const;
       });
 
+      // Count only the committed outcome, never a transaction callback attempt.
+      if (outcome !== "applied") {
+        failedRows.push({
+          lineNumber: row.lineNumber,
+          customerId: row.customerId || foundCustomer.id,
+          email: row.email,
+          reason: outcome === "duplicate"
+            ? "重複付与防止: 同じ付与理由の履歴がすでに存在します。"
+            : "対象ストアの顧客ではありません。",
+        });
+        continue;
+      }
       successCount += 1;
     }
 

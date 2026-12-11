@@ -61,7 +61,7 @@ export async function GET(req: NextRequest) {
       queryRef = queryRef.where('type', '==', type);
     }
 
-    if (reason) {
+    if (reason && reason !== 'admin_edit') {
       queryRef = queryRef.where('reason', '==', reason);
     }
 
@@ -99,6 +99,12 @@ export async function GET(req: NextRequest) {
 
     if (shop) {
       data = data.filter((log) => log.shop === shop);
+    }
+
+    if (reason) {
+      const categories = ['pending_purchase', 'purchase', 'point_use', 'admin_edit', 'bulk_add', 'campaign'];
+      data = data.filter((log) => categories.includes(reason)
+        ? (log.reasonCode || log.reason) === reason : log.reason === reason);
     }
 
     const searchKeyword = search.trim().toLowerCase();

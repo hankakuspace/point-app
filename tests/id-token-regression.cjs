@@ -10,7 +10,7 @@ process.env.SHOPIFY_APP_URL = 'https://pointman.test';
 function load(file, mocks = {}) {
   const code = ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true } }).outputText;
   const mod = { exports: {} };
-  vm.runInNewContext(`(function(require,module,exports){${code}\n})`, { console: { ...console, error() {} }, process, Buffer, URL, Request, Headers, Response, setTimeout, clearTimeout }, { filename: file })(id => id in mocks ? mocks[id] : id === '@/lib/pointUpdateControl' ? load('src/lib/pointUpdateControl.ts') : require(id), mod, mod.exports);
+  vm.runInNewContext(`(function(require,module,exports){${code}\n})`, { console: { ...console, error() {} }, process, Buffer, URL, Request, Headers, Response, setTimeout, clearTimeout }, { filename: file })(id => id in mocks ? mocks[id] : id === '@/lib/adminPointAdjustment' ? load('src/lib/adminPointAdjustment.ts') : id === '@/lib/pointUpdateControl' ? load('src/lib/pointUpdateControl.ts') : require(id), mod, mod.exports);
   return mod.exports;
 }
 const shopify = load('src/lib/shopify.ts', { '@/lib/legacyTokenWriteGuard': { assertLegacyRefreshAllowed() { throw Error('Unexpected token refresh'); } } });
