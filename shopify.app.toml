@@ -41,3 +41,19 @@ redirect_urls = [ "https://point-app-gamma.vercel.app/api/auth/callback" ]
 url = "https://point-app-gamma.vercel.app"
 subpath = "apps"
 prefix = "apps"
+
+[[webhooks.subscriptions]]
+topics = [ "orders/edited" ]
+uri = "https://point-app-gamma.vercel.app/api/webhooks/orders/edited"
+
+[[webhooks.subscriptions]]
+topics = [ "orders/updated" ]
+uri = "https://point-app-gamma.vercel.app/api/webhooks/orders/updated"
+
+[[webhooks.subscriptions]]
+topics = [ "refunds/create" ]
+uri = "https://point-app-gamma.vercel.app/api/webhooks/refunds/create"
+
+[network_access]
+allowed_navigation_hosts = [ "point-app-gamma.vercel.app" ]
+allowed_sources = [ "https://point-app-gamma.vercel.app" ]
