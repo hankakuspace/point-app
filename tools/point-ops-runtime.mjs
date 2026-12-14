@@ -1,4 +1,4 @@
-import {initializeApp,cert} from 'firebase-admin/app';
+import {initializeApp,cert,applicationDefault} from 'firebase-admin/app';
 import {getFirestore} from 'firebase-admin/firestore';
 import {createHmac} from 'node:crypto';
 import {readFileSync} from 'node:fs';
@@ -12,10 +12,10 @@ export function connect(args,{write=false}={}){
  if(emulator){if(emulator!=='127.0.0.1:8787'||!project?.startsWith('demo-')||process.env.GOOGLE_APPLICATION_CREDENTIALS)throw Error('UNSAFE_EMULATOR')}
  else if(project!=='point-app-1bb1d'||!args.includes(write?'--production-write-approved':'--production-read-only'))throw Error('EXPLICIT_TARGET_REQUIRED');
  let options={projectId:project};
- if(!emulator)options.credential=cert({projectId:project,clientEmail:process.env.FIREBASE_CLIENT_EMAIL,privateKey:process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g,'\n')});
+ if(!emulator)options.credential=args.includes('--adc')?applicationDefault():cert({projectId:project,clientEmail:process.env.FIREBASE_CLIENT_EMAIL,privateKey:process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g,'\n')});
  return getFirestore(initializeApp(options,'point-ops-'+process.pid));
 }
-export async function readonlyShopify(db,shop){
+export async function readonlyShopify(db,shop,{onResponse}={}){
  shopDomain(shop);const d=(await db.doc('shops/'+shop).get()).data();
  if(!d?.accessToken)throw Error('MISSING_EXISTING_TOKEN');
  if(d.accessTokenExpiresAt&&(!Number.isFinite(Date.parse(d.accessTokenExpiresAt))||Date.parse(d.accessTokenExpiresAt)<=Date.now()+300000))throw Error('TOKEN_EXPIRED_NORMAL_AUTH_REQUIRED');
@@ -23,7 +23,8 @@ export async function readonlyShopify(db,shop){
  return async(query,variables)=>{
   if(!/^\s*query\b/.test(query))throw Error('READ_ONLY_SHOPIFY_QUERY_REQUIRED');
   for(let attempt=0;attempt<4;attempt++){
-   const response=await fetch(`https://${shop}/admin/api/2026-04/graphql.json`,{method:'POST',redirect:'error',signal:AbortSignal.timeout(30000),headers:{'Content-Type':'application/json','X-Shopify-Access-Token':token},body:JSON.stringify({query,variables})});
+   const response=await fetch(`https://${shop}/admin/api/2026-10/graphql.json`,{method:'POST',redirect:'error',signal:AbortSignal.timeout(30000),headers:{'Content-Type':'application/json','X-Shopify-Access-Token':token},body:JSON.stringify({query,variables})});
+   onResponse?.({requestedVersion:'2026-10',effectiveVersion:response.headers.get('x-shopify-api-version'),httpStatus:response.status});
    if(response.status===429){await new Promise(r=>setTimeout(r,1000*(attempt+1)));continue}
    if(!response.ok)throw Error('SHOPIFY_HTTP_'+response.status);
    const body=await response.json();
@@ -43,7 +44,7 @@ export function paidHandler(db,queryAPI,{preserveOnly=false}={}){
    if(id==='@/lib/shopify')return {callShopifyAdminAPI:(query,variables)=>queryAPI('query '+query.replace(/^\s*query\s*/,''),variables)};
    if(id==='@/lib/pointUpdateControl'&&preserveOnly){const control=load('lib/pointUpdateControl.ts');return {...control,assertPointUpdatesActive:async(tx,store)=>{await control.assertPointUpdatesActive(tx,store);throw new Error('POINT_UPDATES_PAUSED')}};}
    if(id.startsWith('@/'))return load(id.slice(2)+'.ts');
-   if(id==='./pointUpdateControl')return load('lib/pointUpdateControl.ts');
+   if(id.startsWith('./'))return load('lib/'+id.slice(2)+'.ts');
    return require(id);
   };
   vm.runInNewContext('(function(require,module,exports){'+compiled+'\n})',{process,Buffer,Request,Response,URL,Headers,Error,console:{log(){},warn(){},error(){}},setTimeout})(req,mod,mod.exports);cache.set(rel,mod.exports);return mod.exports;

@@ -269,7 +269,7 @@ export async function POST(req: Request) {
       `;
 
       const response = await fetch(
-        `https://${shop}/admin/api/2025-07/graphql.json`,
+        `https://${shop}/admin/api/2026-10/graphql.json`,
         {
           method: "POST",
           headers: {

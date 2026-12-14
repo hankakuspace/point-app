@@ -1,3 +1,4 @@
+import { orderPointChangeHandler } from "@/lib/orderPointChangeHandler";
 import { assertPointUpdatesActive } from "@/lib/pointUpdateControl";
 // src/app/api/webhooks/orders/paid/route.ts
 import crypto from "crypto";
@@ -12,12 +13,14 @@ type ShopifyOrderPaidPayload = {
   total_price?: string;
   subtotal_price?: string;
   financial_status?: string;
+  currency?: string;
   discount_codes?: Array<{
     code?: string;
     amount?: string;
     type?: string;
   }>;
   line_items?: Array<{
+    id?: number | string;
     product_id?: number | string | null;
     price?: string;
     quantity?: number | string;
@@ -212,6 +215,17 @@ export async function POST(req: Request) {
       );
     }
 
+    // Additional payment on an already recorded order uses the same cumulative calculator.
+    // This read/network work is outside the retryable purchase transaction.
+    if (req.headers.get("x-shopify-topic") === "orders/paid") {
+      const existing = await db.collection("point_logs").doc(`purchase_${orderId}`).get();
+      if (existing.data()?.orderAdjustment?.purchaseConditions?.verified) {
+        return orderPointChangeHandler(db, callShopifyAdminAPI)(new Request(req.url, {
+          method: "POST", headers: req.headers, body: rawBody,
+        }));
+      }
+    }
+
     // Retain only the calculation inputs, never signatures, credentials or arbitrary payload fields.
     pendingContext = { shop: shopDomain, orderId, customerId, payload: {
       id: orderId, email, customer: customerId ? { id: customerId } : null,
@@ -239,6 +253,7 @@ export async function POST(req: Request) {
     let excludedLineItemsSubtotal = 0;
     let eligibleLineItemsSubtotal: number | null = null;
     let excludedProductIds: string[] = [];
+    let exclusionEvidenceComplete = true;
 
     if (excludedTags.length > 0 && lineItems.length > 0) {
       const productIds = lineItems
@@ -246,6 +261,7 @@ export async function POST(req: Request) {
         .filter(Boolean);
 
       const productTagsById = await fetchProductTagsByIds(productIds, shopDomain);
+      exclusionEvidenceComplete = productIds.every(id => productTagsById.has(id));
 
       let eligibleSubtotal = 0;
       let excludedSubtotal = 0;
@@ -408,6 +424,25 @@ export async function POST(req: Request) {
           totalPrice, subtotalPrice, calculationBase: effectiveCalculationBase, originalCalculationBase: grantBase,
           pointDiscountAmount, pointDiscountDeduction, includeShipping, pointRate: grantRate, excludedTags,
           excludedLineItemsSubtotal, eligibleLineItemsSubtotal, excludedProductIds, timestamp: now,
+          // Immutable purchased calculator evidence; never reconstructed from later settings.
+          orderAdjustment: {
+            version: 1, appliedPoints: addPoints, autoAdjustedPoints: 0, manualLinks: [],
+            sourceUpdatedAt: null, snapshotHash: null, revision: 0,
+            purchaseConditions: {
+              verified: !pendingSnap.exists && payload.currency === "JPY" && exclusionEvidenceComplete && lineItems.length > 0 &&
+                lineItems.every(l => !!l.id && (excludedTags.length === 0 || !!l.product_id) && Number.isSafeInteger(calculateLineItemSubtotal(l))),
+              evidenceIds: [pointLogRef.id], currency: payload.currency || "unknown", rate: grantRate,
+              originalBase: effectiveCalculationBase, originalPoints: addPoints, includeShipping,
+              basis: excludedTags.length ? "legacy_eligible_lines" : includeShipping ? "legacy_total" : "legacy_subtotal",
+              rounding: "legacy_floor", calculatorVersion: "legacy-paid-v1", apiVersion: "2026-10",
+              excludedTags, taxPolicy: "legacy_payload_total_or_subtotal",
+              pointDiscountPolicy: pointDiscountDeduction === 0 ? "none" : "legacy_point_discount_review",
+              lines: lineItems.map(l => ({ id: String(l.id || ""), productId: l.product_id ? String(l.product_id) : null,
+                kind: l.product_id ? "product" : "unknown", eligible: !excludedProductIds.includes(String(l.product_id || "")),
+                eligibilityVerified: (excludedTags.length === 0 || !!l.product_id) && exclusionEvidenceComplete,
+                productLookupFailed: !exclusionEvidenceComplete, remainingNet: calculateLineItemSubtotal(l) })),
+            },
+          },
         });
       }
       if (redemptionRef && redemptionPoints > 0 && pointUseRef) {

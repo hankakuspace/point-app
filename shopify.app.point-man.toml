@@ -6,7 +6,7 @@ application_url = "https://point-app-gamma.vercel.app"
 embedded = true
 
 [webhooks]
-api_version = "2026-04"
+api_version = "2026-10"
 
 [[webhooks.subscriptions]]
 compliance_topics = [ "customers/data_request" ]

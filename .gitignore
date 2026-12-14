@@ -13,3 +13,6 @@ splited.*
 .env.*.local
 src/.env.local
 src/.env.*.local
+
+# Reproducible synthetic test outputs only
+/tests/.artifacts/

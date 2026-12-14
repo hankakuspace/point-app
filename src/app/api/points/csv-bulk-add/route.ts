@@ -1,3 +1,5 @@
+import { setTimeout as retryDelay } from "node:timers/promises";
+import type { Transaction } from "firebase-admin/firestore";
 import { assertPointUpdatesActive } from "@/lib/pointUpdateControl";
 // src/app/api/points/csv-bulk-add/route.ts
 import { NextRequest, NextResponse } from "next/server";
@@ -179,6 +181,30 @@ function duplicatePointLogQuery(params: {
     .where("reason", "==", params.reason);
 }
 
+// Only restart the exact closed-transaction failure; other SDK errors retain their behavior.
+async function runCsvRowTransaction<T>(update: (transaction: Transaction) => Promise<T>): Promise<T> {
+  let callbackAttempts = 0;
+  // Share the SDK's normal five-attempt budget across at most three transaction runs.
+  // This prevents nested application/SDK retries from multiplying into fifteen attempts.
+  const callbackBudget = 5;
+  for (let run = 0; run < 3; run += 1) {
+    try {
+      return await db.runTransaction(async (transaction) => {
+        if (callbackAttempts >= callbackBudget) throw new Error("CSV_TRANSACTION_RETRY_BUDGET_EXHAUSTED");
+        callbackAttempts += 1;
+        return update(transaction);
+      }, { maxAttempts: callbackBudget - callbackAttempts });
+    } catch (error) {
+      const failure = error as { code?: unknown; message?: unknown } | null;
+      const closed = failure?.code === 3 && typeof failure.message === "string" &&
+        /^(?:3 INVALID_ARGUMENT: )?Transaction is invalid or closed\.$/.test(failure.message);
+      if (!closed || run === 2 || callbackAttempts >= callbackBudget) throw error;
+      await retryDelay(50 * (run + 1));
+    }
+  }
+  throw new Error("CSV_TRANSACTION_RETRY_BUDGET_EXHAUSTED");
+}
+
 export async function POST(req: NextRequest) {
   try {
     const requestedShop = req.nextUrl.searchParams.get("shop") || "";
@@ -262,7 +288,7 @@ export async function POST(req: NextRequest) {
 
       const reason = row.reason || defaultReason || "csv_import";
 
-      const outcome = await db.runTransaction(async (transaction) => {
+      const outcome = await runCsvRowTransaction(async (transaction) => {
         const latestCustomerSnap = await transaction.get(foundCustomer.ref);
         const latestCustomerData = latestCustomerSnap.data() || {};
         const latestShop = typeof latestCustomerData.shop === "string"

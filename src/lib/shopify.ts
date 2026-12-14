@@ -1,7 +1,7 @@
 import { assertLegacyRefreshAllowed } from "@/lib/legacyTokenWriteGuard";
 // src/lib/shopify.ts
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { shopifyApi, LATEST_API_VERSION } from "@shopify/shopify-api";
+import { shopifyApi, type ApiVersion } from "@shopify/shopify-api";
 import "@shopify/shopify-api/adapters/node";
 
 // Only canonical Shopify shop hosts may receive credentials.
@@ -115,7 +115,8 @@ export const shopify = shopifyApi({
     : ["read_discounts", "write_discounts"],
   hostName: process.env.SHOPIFY_APP_URL!.replace(/^https?:\/\//, ""),
   isEmbeddedApp: true,
-  apiVersion: LATEST_API_VERSION,
+  // SDK 11.14.1 accepts this explicit version at runtime; its enum predates 2026-10.
+  apiVersion: "2026-10" as ApiVersion,
   sessionStorage: new SimpleMemorySessionStorage(),
 });
 
@@ -316,7 +317,7 @@ export async function callShopifyAdminAPI(
   const { targetShop, accessToken } = await getShopifyAdminAccessToken(shop);
 
   const response = await fetch(
-    `https://${targetShop}/admin/api/2025-07/graphql.json`,
+    `https://${targetShop}/admin/api/2026-10/graphql.json`,
     {
       method: "POST",
       redirect: "error",
