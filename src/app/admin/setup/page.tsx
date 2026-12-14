@@ -1,3 +1,4 @@
+import ShopifyAuthCheck from "./ShopifyAuthCheck";
 // src/app/admin/setup/page.tsx
 export const dynamic = "force-dynamic";
 
@@ -27,6 +28,7 @@ const setupSteps = [
 export default function SetupPage() {
   return (
     <main style={{ display: "grid", gap: "20px" }}>
+      <ShopifyAuthCheck />
       <section
         style={{
           background: "#ffffff",
