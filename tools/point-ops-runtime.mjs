@@ -40,7 +40,7 @@ export function paidHandler(db,queryAPI,{preserveOnly=false}={}){
   const mod={exports:{}};const text=readFileSync(fileURLToPath(new URL('../src/'+rel,import.meta.url)),'utf8');
   const compiled=ts.transpileModule(text,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,esModuleInterop:true}}).outputText;
   const req=id=>{
-   if(id==='@/lib/firebaseAdmin')return {db:{collection:name=>db.collection(name),runTransaction:fn=>db.runTransaction(async tx=>await fn(tx))}};
+   if(id==='@/lib/firebaseAdmin')return {db:{doc:path=>db.collection(path.slice(0,path.indexOf("/"))).doc(path.slice(path.indexOf("/")+1)),collection:name=>db.collection(name),runTransaction:fn=>db.runTransaction(async tx=>await fn(tx))}};
    if(id==='@/lib/shopify')return {callShopifyAdminAPI:(query,variables)=>queryAPI('query '+query.replace(/^\s*query\s*/,''),variables)};
    if(id==='@/lib/pointUpdateControl'&&preserveOnly){const control=load('lib/pointUpdateControl.ts');return {...control,assertPointUpdatesActive:async(tx,store)=>{await control.assertPointUpdatesActive(tx,store);throw new Error('POINT_UPDATES_PAUSED')}};}
    if(id.startsWith('@/'))return load(id.slice(2)+'.ts');

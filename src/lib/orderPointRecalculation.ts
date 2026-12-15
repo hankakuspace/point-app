@@ -18,8 +18,15 @@ export type RemainingLine = {
   // Already net of removals, refunds and all relevant discounts. Never quantity * original price.
   remainingNet: number;
 };
-export type Transaction = { id: string; kind: string; status: string; amount: number };
+export type Transaction = { id: string; kind: string; status: string; amount: number; parentId?: string };
+export type ReversalSnapshotEvidence = {
+  complete: boolean; verified: boolean; cancelledAt: string | null;
+  successfulCapturedAmount: number; successfulRefundedAmount: number;
+  pendingRefund: boolean; voidConfirmed: boolean; neverCapturedConfirmed: boolean;
+  discounts: { redemptionId: string; originalDiscountAmount: number; refundedDiscountAmount: number; allocationVerified: boolean }[];
+};
 export type OrderSnapshot = OrderIdentity & {
+  reversalEvidence?: ReversalSnapshotEvidence;
   updatedAt: string; fetchedAt: string; complete: boolean; currency: string;
   currentTotal: number; currentSubtotal: number; pointDiscountDeduction: number;
   lines: RemainingLine[]; transactions: Transaction[]; outstanding: number;
@@ -162,7 +169,7 @@ export function verifiedOrderChangeTrigger(raw: string, headers: Headers, secret
   if (header.length !== expected.length || !timingSafeEqual(Buffer.from(header), Buffer.from(expected))) throw new Error("WEBHOOK_SIGNATURE_INVALID");
   const shop = headers.get("x-shopify-shop-domain") || "";
   const topic = headers.get("x-shopify-topic") || "";
-  if (!canonicalShop(shop) || !["orders/paid", "orders/edited", "orders/updated", "refunds/create"].includes(topic)) throw new Error("WEBHOOK_CONTEXT_INVALID");
+  if (!canonicalShop(shop) || !["orders/paid", "orders/edited", "orders/updated", "refunds/create", "orders/cancelled"].includes(topic)) throw new Error("WEBHOOK_CONTEXT_INVALID");
   const body = JSON.parse(raw);
   const id = topic === "orders/edited" ? body.order_edit?.order_id : topic === "refunds/create" ? body.order_id : body.id;
   if (typeof id !== "string" && !Number.isSafeInteger(id)) throw new Error("ORDER_ID_UNSAFE");

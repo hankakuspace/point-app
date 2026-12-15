@@ -36,3 +36,5 @@ API9+購入版保持2、CSV再試行17、安定性driverもrepo内です。実AP
 ## 先行監査との分割検証
 
 `node tests/run-isolated.cjs cli-audit-split` は実APIで観測した金額・明細数・返金数だけを使い、ID・明細配賦など未保持項目を合成したmockと実Firestore EmulatorでCLIのplanを検証します。生の実API応答の再生や本番CLI通し成功ではありません。条件不足保留・0pt pending・再送時の残高34維持を検証します。既存412ケースの件数には含めません。
+
+第6工程: `node tests/run-isolated.cjs order-reversal order-reversal-snapshot order-reversal-emulator`。Emulatorは127.0.0.1:8787、demo-pointman-phase6のみ。全額取消と利用返還は別履歴、資金不足は全体保留、CLI planは書込なし。既存本番への接続・テスト注文・実ポイント操作は禁止。

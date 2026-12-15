@@ -207,7 +207,7 @@ export async function POST(req: Request) {
       });
     }
 
-    if (!Number.isFinite(totalPrice) || totalPrice <= 0) {
+    if (!Number.isFinite(totalPrice) || totalPrice < 0 || (totalPrice === 0 && !(pointDiscountCode && pointDiscountAmount > 0))) {
       console.warn("Webhook skipped: invalid total price", { orderId, totalPrice });
       return NextResponse.json(
         { success: false, message: "Invalid total price" },
@@ -408,6 +408,7 @@ export async function POST(req: Request) {
       }
       const now = new Date().toISOString();
       const nextPoints = currentPoints + addPoints - redemptionPoints;
+      if (!Number.isSafeInteger(nextPoints) || nextPoints < 0) throw new Error("POINT_USE_BALANCE_CONFLICT");
       if (customerSnap?.exists) {
         transaction.update(customerRef, { points: nextPoints, updatedAt: now });
       } else {
@@ -417,7 +418,7 @@ export async function POST(req: Request) {
           shop: shopDomain, email, name: "", points: nextPoints, createdAt: now, updatedAt: now,
         });
       }
-      if (addPoints > 0) {
+      if (addPoints > 0 || redemptionPoints > 0) {
         transaction.set(pointLogRef, {
           customerDocId: customerRef.id, customerId: customerId || null,
           shop: shopDomain, type: "add", points: addPoints, orderId, reason: "purchase", email,
@@ -462,7 +463,7 @@ export async function POST(req: Request) {
     if (pendingContext) {
       const safeCode = ["CUSTOMER_OWNERSHIP_CONFLICT", "CUSTOMER_IDENTITY_CONFLICT", "CUSTOMER_NOT_FOUND",
         "ORDER_OWNERSHIP_CONFLICT", "REDEMPTION_OWNERSHIP_CONFLICT", "REDEMPTION_STATE_CONFLICT",
-        "CUSTOMER_BALANCE_INVALID", "PENDING_REDACTED", "POINT_UPDATES_PAUSED", "PENDING_CALCULATION_REVIEW_REQUIRED"].includes(code) ? code : "PURCHASE_PROCESSING_FAILED";
+        "CUSTOMER_BALANCE_INVALID", "POINT_USE_BALANCE_CONFLICT", "PENDING_REDACTED", "POINT_UPDATES_PAUSED", "PENDING_CALCULATION_REVIEW_REQUIRED"].includes(code) ? code : "PURCHASE_PROCESSING_FAILED";
       const context = pendingContext;
       const replayPayload = { ...context.payload };
       delete replayPayload.email;

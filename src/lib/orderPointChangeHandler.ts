@@ -1,3 +1,4 @@
+import { applyOrderPointReversal } from "./orderPointReversalTransaction";
 import { createHash } from "crypto";
 import type { Firestore } from "firebase-admin/firestore";
 import { verifiedOrderChangeTrigger, type OrderIdentity } from "./orderPointRecalculation";
@@ -33,13 +34,15 @@ export function orderPointChangeHandler(db: Firestore, queryAPI: QueryAPI) {
       return Response.json({ success: true, pending: true });
     }
     let snapshot;
-    try { snapshot = await fetchOrderPointSnapshot(queryAPI, identity, saved.orderAdjustment.purchaseConditions, trigger.topic, body.order_edit?.committed_at); }
+    try { snapshot = await fetchOrderPointSnapshot(queryAPI, identity, saved.orderAdjustment.purchaseConditions, trigger.topic, body.order_edit?.committed_at, true); }
     catch {
       await preserveOrderChange(db, identity, change, "SHOPIFY_SNAPSHOT_REVIEW");
       return Response.json({ success: true, pending: true });
     }
     // Querying Shopify/refresh occurs above, never inside the retryable transaction.
-    const result = await applyOrderPointSnapshot(db, identity, snapshot, trigger.topic);
+    const result = snapshot.cancelled || snapshot.fullyRefunded || snapshot.reversalEvidence?.discounts.length
+      ? await applyOrderPointReversal(db, identity, snapshot, trigger.topic)
+      : await applyOrderPointSnapshot(db, identity, snapshot, trigger.topic);
     return Response.json({ success: true, ...result });
   };
 }
@@ -56,6 +59,8 @@ export async function replayPendingOrderChange(db: Firestore, queryAPI: QueryAPI
   const changes: Array<{ topic: string; updatedAt: string }> = saved.replayPayload?.changes || [];
   const edit = [...changes].filter(c => c.topic === "orders/edited" && Number.isFinite(Date.parse(c.updatedAt)))
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0];
-  const snapshot = await fetchOrderPointSnapshot(queryAPI, identity, conditions, edit ? "orders/edited" : "orders/updated", edit?.updatedAt);
-  return applyOrderPointSnapshot(db, identity, snapshot, edit ? "orders/edited" : "orders/updated");
+  const snapshot = await fetchOrderPointSnapshot(queryAPI, identity, conditions, edit ? "orders/edited" : "orders/updated", edit?.updatedAt, true);
+  const topic = edit ? "orders/edited" : "orders/updated";
+  return snapshot.cancelled || snapshot.fullyRefunded || snapshot.reversalEvidence?.discounts.length
+    ? applyOrderPointReversal(db, identity, snapshot, topic) : applyOrderPointSnapshot(db, identity, snapshot, topic);
 }

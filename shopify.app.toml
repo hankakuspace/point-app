@@ -57,3 +57,7 @@ uri = "https://point-app-gamma.vercel.app/api/webhooks/refunds/create"
 [network_access]
 allowed_navigation_hosts = [ "point-app-gamma.vercel.app" ]
 allowed_sources = [ "https://point-app-gamma.vercel.app" ]
+
+[[webhooks.subscriptions]]
+topics = [ "orders/cancelled" ]
+uri = "https://point-app-gamma.vercel.app/api/webhooks/orders/cancelled"
