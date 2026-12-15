@@ -84,6 +84,11 @@ export default function ShopifyAuthCheck() {
         {audit.order && <>
           <p>現在金額: {audit.order.total}円 / 明細: {audit.order.lineCount}件 / 返金: {audit.order.refundCount}件 / 成功返金: {audit.order.successfulRefund}円</p>
           <p>参考差分: {audit.order.referenceDifference === null ? "根拠不足のため保留" : `${audit.order.referenceDifference}pt`}</p>
+          {audit.order.reversalCompatibility && <>
+            <p>返還用項目取得: {audit.order.reversalCompatibility.fieldsAvailable ? "確認済み" : "要確認"} / 原額: {audit.order.reversalCompatibility.originalAmountsValid ? "整合" : "要確認"} / 割引一覧完了: {audit.order.reversalCompatibility.discountApplicationsComplete ? "確認済み" : "要確認"}</p>
+            <p>明細割引配賦: {audit.order.reversalCompatibility.discountAllocationValid ? "整合" : "要確認"} / 取引識別: {audit.order.reversalCompatibility.transactionIdentityValid ? "整合" : "要確認"} / 親取引参照: {audit.order.reversalCompatibility.parentReferencesValid ? "整合" : "要確認"} / 返金識別: {audit.order.reversalCompatibility.refundIdentityValid ? "整合" : "要確認"}</p>
+            <p>割引件数: {audit.order.reversalCompatibility.discountApplicationCount} / 配賦件数: {audit.order.reversalCompatibility.allocationCount} / 親取引参照件数: {audit.order.reversalCompatibility.parentLinkCount}</p>
+          </>}
           <p>参考計算のみです。購入時条件・手動補正との対応は別途確認し、自動補正・移行の実行許可には使用しません。</p>
         </>}
         {audit.webhooks && <>

@@ -8,13 +8,15 @@ type Input = { shop: string; mode: "order" | "webhooks"; orderId?: string; manua
 type Money = { shopMoney: { amount: string; currencyCode: string } };
 type Page = { hasNextPage: boolean; endCursor?: string | null };
 type Connection<T> = { nodes: T[]; pageInfo: Page };
-type Transaction = { kind: string; status: string; amountSet: Money };
-type Line = { id: string; quantity: number; currentQuantity: number; originalUnitPriceSet: Money;
+type Transaction = { id: string; parentTransaction: { id: string } | null; kind: string; status: string; amountSet: Money };
+type Allocation = { allocatedAmountSet: Money; discountApplication: { index: number } };
+type Line = { discountAllocations: Allocation[]; id: string; quantity: number; currentQuantity: number; originalUnitPriceSet: Money;
   discountedTotalSet: Money; totalDiscountSet: Money; product: { legacyResourceId: string; tags: string[] } | null };
-type Refund = { refundLineItems: Connection<{ quantity: number; lineItem: { id: string }; subtotalSet: Money }>;
+type Refund = { id: string; refundLineItems: Connection<{ quantity: number; lineItem: { id: string }; subtotalSet: Money }>;
   transactions: Connection<Transaction> };
 type Order = { legacyResourceId: string; updatedAt: string; currencyCode: string; edited: boolean;
   cancelledAt: string | null; displayFinancialStatus: string; customer: { legacyResourceId: string } | null;
+  totalPriceSet: Money; subtotalPriceSet: Money; discountApplications: Connection<{ index: number; code?: string }>;
   currentTotalPriceSet: Money; currentSubtotalPriceSet: Money; currentShippingPriceSet: Money;
   currentTotalTaxSet: Money; currentTotalDiscountsSet: Money; totalOutstandingSet: Money;
   lineItems: Connection<Line>; transactions: Transaction[]; refunds: Refund[] };
@@ -27,6 +29,7 @@ export type AuditResult = { ok: boolean; requestedVersion: string; effectiveVers
     quantityValid: boolean; lineAmountsValid: boolean; refundAllocationMatches: boolean; customClassification: "not_inferred_from_null_product";
     referenceDifference: number | null; referenceTarget: number | null; appliedOrderPoints: number;
     manualReferenceVerified: boolean; manualReferencesComplete: boolean; rateSource: "purchase_record" | "operator_reference" | "unavailable";
+    reversalCompatibility: { fieldsAvailable: boolean; originalAmountsValid: boolean; discountApplicationsComplete: boolean; discountAllocationValid: boolean; transactionIdentityValid: boolean; parentReferencesValid: boolean; refundIdentityValid: boolean; discountApplicationCount: number; allocationCount: number; parentLinkCount: number };
     purchaseConditionsComplete: boolean; automaticAdjustmentAllowed: false; reviewRequired: true };
   webhooks?: { entries: Array<{ topic: string; host: string; apiVersion: string; count: number }>;
     complete: boolean; duplicateCount: number; nonFormalHostCount: number; appConfigurationIncluded: false } };
@@ -46,11 +49,12 @@ export function parseAuditInput(value: unknown): Input {
 }
 const moneyFields = "shopMoney{amount currencyCode}";
 const ORDER_QUERY = `query PointManReadOnlyOrder($id:ID!,$after:String){order(id:$id){legacyResourceId updatedAt currencyCode edited cancelledAt displayFinancialStatus customer{legacyResourceId}
+ totalPriceSet{${moneyFields}} subtotalPriceSet{${moneyFields}} discountApplications(first:250){nodes{index ... on DiscountCodeApplication{code}}pageInfo{hasNextPage}}
  currentTotalPriceSet{${moneyFields}} currentSubtotalPriceSet{${moneyFields}} currentShippingPriceSet{${moneyFields}}
  currentTotalTaxSet{${moneyFields}} currentTotalDiscountsSet{${moneyFields}} totalOutstandingSet{${moneyFields}}
- lineItems(first:100,after:$after){nodes{id quantity currentQuantity originalUnitPriceSet{${moneyFields}} discountedTotalSet{${moneyFields}} totalDiscountSet{${moneyFields}} product{legacyResourceId tags}}pageInfo{hasNextPage endCursor}}
- transactions(first:250){kind status amountSet{${moneyFields}}}
- refunds{refundLineItems(first:100){nodes{quantity lineItem{id} subtotalSet{${moneyFields}}}pageInfo{hasNextPage}} transactions(first:100){nodes{kind status amountSet{${moneyFields}}}pageInfo{hasNextPage}}}}}`;
+ lineItems(first:100,after:$after){nodes{id discountAllocations{allocatedAmountSet{${moneyFields}} discountApplication{index}} quantity currentQuantity originalUnitPriceSet{${moneyFields}} discountedTotalSet{${moneyFields}} totalDiscountSet{${moneyFields}} product{legacyResourceId tags}}pageInfo{hasNextPage endCursor}}
+ transactions(first:250){id parentTransaction{id} kind status amountSet{${moneyFields}}}
+ refunds{id refundLineItems(first:100){nodes{quantity lineItem{id} subtotalSet{${moneyFields}}}pageInfo{hasNextPage}} transactions(first:100){nodes{id parentTransaction{id} kind status amountSet{${moneyFields}}}pageInfo{hasNextPage}}}}}`;
 const WEBHOOK_QUERY = `query PointManReadOnlySubscriptions($after:String){webhookSubscriptions(first:100,after:$after){nodes{topic uri apiVersion{handle}}pageInfo{hasNextPage endCursor}}}`;
 function amount(value: Money): number {
   const v = value?.shopMoney;
@@ -136,6 +140,30 @@ export async function runShopifyReadOnlyAudit(input: Input, deps: { db: Firestor
         f.refundLineItems.nodes.reduce((n, l) => n + amount(l.subtotalSet), 0) === f.transactions.nodes.reduce((n, t) => n + amount(t.amountSet), 0));
       const quantityValid = lines.every(l => Number.isSafeInteger(l.quantity) && Number.isSafeInteger(l.currentQuantity) && l.quantity >= l.currentQuantity && l.currentQuantity >= 0);
       const lineAmountsValid = lines.every(l => [l.originalUnitPriceSet, l.discountedTotalSet, l.totalDiscountSet].every(v => amount(v) >= 0));
+      // Fixed, anonymous compatibility evidence only; never return discount codes, IDs or raw payloads.
+      const validMoney = (v: Money) => { try { return amount(v) >= 0; } catch { return false; } };
+      const apps = order.discountApplications;
+      const txs = [...order.transactions, ...order.refunds.flatMap(f => f.transactions.nodes)];
+      const idValid = (id: unknown) => typeof id === "string" && /^gid:\/\/shopify\/OrderTransaction\/[1-9][0-9]*$/.test(id);
+      const fieldsAvailable = !!order.totalPriceSet && !!order.subtotalPriceSet && Array.isArray(apps?.nodes) && typeof apps?.pageInfo?.hasNextPage === "boolean" &&
+        lines.every(l => Array.isArray(l.discountAllocations)) && txs.every(t => idValid(t.id) && Object.hasOwn(t, "parentTransaction")) &&
+        order.refunds.every(f => typeof f.id === "string" && /^gid:\/\/shopify\/Refund\/[1-9][0-9]*$/.test(f.id));
+      const indices = (apps?.nodes || []).map(a => a.index);
+      const allocations = lines.flatMap(l => l.discountAllocations || []);
+      const transactionIds = new Set(order.transactions.map(t => t.id));
+      const sameTransaction = (a: Transaction, b: Transaction) => a.kind === b.kind && a.status === b.status && amount(a.amountSet) === amount(b.amountSet) && a.parentTransaction?.id === b.parentTransaction?.id;
+      const reversalCompatibility = {
+        fieldsAvailable,
+        originalAmountsValid: validMoney(order.totalPriceSet) && validMoney(order.subtotalPriceSet) && amount(order.totalPriceSet) >= amount(order.subtotalPriceSet),
+        discountApplicationsComplete: apps?.pageInfo?.hasNextPage === false && indices.every(i => Number.isSafeInteger(i) && i >= 0) && new Set(indices).size === indices.length,
+        discountAllocationValid: lines.every(l => Array.isArray(l.discountAllocations)) && allocations.every(a => validMoney(a.allocatedAmountSet) && indices.includes(a.discountApplication?.index)),
+        transactionIdentityValid: txs.every(t => idValid(t.id)) && transactionIds.size === order.transactions.length && order.refunds.every(f => new Set(f.transactions.nodes.map(t => t.id)).size === f.transactions.nodes.length) &&
+          txs.every(t => txs.filter(other => other.id === t.id).every(other => sameTransaction(t, other))),
+        parentReferencesValid: txs.every(t => Object.hasOwn(t, "parentTransaction") && (t.parentTransaction === null || (idValid(t.parentTransaction?.id) && t.parentTransaction.id !== t.id && transactionIds.has(t.parentTransaction.id)))),
+        refundIdentityValid: order.refunds.every(f => typeof f.id === "string" && /^gid:\/\/shopify\/Refund\/[1-9][0-9]*$/.test(f.id)) && new Set(order.refunds.map(f => f.id)).size === order.refunds.length,
+        discountApplicationCount: indices.length, allocationCount: allocations.length, parentLinkCount: txs.filter(t => t.parentTransaction?.id).length,
+      };
+      if (apps?.pageInfo?.hasNextPage !== false) complete = false;
       let applied = Number(purchase!.orderAdjustment?.appliedPoints ?? purchase!.points), manualVerified = false;
       if (!Number.isSafeInteger(applied) || applied < 0) throw Error("PURCHASE_POINTS_REVIEW");
       if (input.manualOperationId) {
@@ -168,7 +196,7 @@ export async function runShopifyReadOnlyAudit(input: Input, deps: { db: Firestor
         referenceTarget: target, appliedOrderPoints: applied, manualReferenceVerified: manualVerified, manualReferencesComplete,
         rateSource: typeof savedRate === "number" && savedRate > 0 && savedRate <= 1 ? "purchase_record" : input.referenceRate ? "operator_reference" : "unavailable",
         purchaseConditionsComplete: purchase!.orderAdjustment?.purchaseConditions?.verified === true,
-        automaticAdjustmentAllowed: false, reviewRequired: true };
+        reversalCompatibility, automaticAdjustmentAllowed: false, reviewRequired: true };
       if (!complete) throw Error("PAGINATION_REVIEW");
     }
     result.ok = true;
